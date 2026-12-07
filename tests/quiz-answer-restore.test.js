@@ -34,8 +34,29 @@ describe('quiz own-answer restore — wiring', () => {
   it('hydrates the classData store renderQuestion reads (users[user].answers)', () => {
     expect(INDEX).toMatch(/u\.answers\[qid\]\s*=\s*\{\s*value:\s*parseResponse\(row\.response\),\s*timestamp:\s*tsOf\(row\)\s*\}/);
   });
-  it('acceptUsername calls it on sign-in AND reload (fire-and-forget)', () => {
-    expect(AUTH).toMatch(/window\.restoreOwnAnswersFromLedger\(\)\.catch/);
+  it('acceptUsername awaits restoreOwnAnswersFromLedger before returning', () => {
+    expect(AUTH).toMatch(/await\s+window\.restoreOwnAnswersFromLedger\(\)/);
+  });
+  it('onload refreshes sliding roster session before promptUsername and URL navigation', () => {
+    const onloadIdx = INDEX.indexOf('window.onload = async function');
+    const onloadEnd = INDEX.indexOf('async function handleURLNavigation', onloadIdx);
+    const onloadBody = INDEX.slice(onloadIdx, onloadEnd);
+    const iRefresh = onloadBody.indexOf('refreshIfNeeded');
+    const iPrompt = onloadBody.indexOf('await promptUsername()');
+    const iNav = onloadBody.indexOf('await handleURLNavigation()');
+    expect(iRefresh).toBeGreaterThan(-1);
+    expect(iPrompt).toBeGreaterThan(iRefresh);
+    expect(iNav).toBeGreaterThan(iPrompt);
+  });
+  it('showRosterSignIn calls handleURLNavigation after acceptUsername', () => {
+    const fn = AUTH.slice(AUTH.indexOf('showRosterSignIn = function'));
+    expect(fn).toMatch(/await\s+acceptUsername[\s\S]*?handleURLNavigation/);
+  });
+  it('renders a persistent #ledgerRestoreNotice banner and re-renders open lessons on late restore', () => {
+    expect(INDEX).toContain('id="ledgerRestoreNotice"');
+    const fn = INDEX.slice(INDEX.indexOf('window.restoreOwnAnswersFromLedger'), INDEX.indexOf('function _hideLedgerRestoreNotice'));
+    expect(fn).toContain('loadLessonWithResources');
+    expect(fn).toContain('_showLedgerRestoreNotice');
   });
 });
 

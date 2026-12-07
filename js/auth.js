@@ -199,6 +199,9 @@ window.showRosterSignIn = function showRosterSignIn() {
         // sets currentUsername + consensusUsername + IDB meta and boots the
         // session, transitioning out of this sign-in screen into the quiz.
         await acceptUsername(result.username || username);
+        if (typeof window.handleURLNavigation === 'function') {
+            await window.handleURLNavigation();
+        }
     }
 
     if (btnEl) btnEl.addEventListener('click', submit);
@@ -222,7 +225,12 @@ window.showRosterSignIn = function showRosterSignIn() {
         window.RosterNameFinder.open({
             rosterUrl: base ? (base + '/roster/section/PeriodX') : '',
             signIn: function (u, p) { return window.rosterClient.signIn(u, p); },
-            onSuccess: async function (result, username) { await acceptUsername((result && result.username) || username); },
+            onSuccess: async function (result, username) {
+                await acceptUsername((result && result.username) || username);
+                if (typeof window.handleURLNavigation === 'function') {
+                    await window.handleURLNavigation();
+                }
+            },
             onTypeUsername: function () { try { if (userEl) userEl.focus(); } catch (_) {} }
         });
     }
@@ -861,6 +869,7 @@ window.acceptUsername = async function(name) {
     const _prevUsername = currentUsername;
     // Normalize username to Title_Case to prevent case-sensitivity orphans
     currentUsername = normalizeUsername(name);
+    window.currentUsername = currentUsername;
     const _identitySwitched = !!(_prevUsername && _prevUsername !== currentUsername);
 
     // Guests are retired (2026-06-25): a real roster sign-in is the only path that
@@ -921,9 +930,14 @@ window.acceptUsername = async function(name) {
     // Restore this student's OWN prior quiz answers from the authoritative roster
     // ledger — the normal sign-in path never hydrates own answers into classData
     // (peer-data self-filters + is turbo-only), so a fresh device / storage wipe
-    // showed none of their quiz work. Fire-and-forget; runs on sign-in AND reload.
+    // showed none of their quiz work. Awaited so open-URL navigation renders
+    // already-restored answers; runs on sign-in AND reload.
     if (typeof window.restoreOwnAnswersFromLedger === 'function') {
-        window.restoreOwnAnswersFromLedger().catch(function () {});
+        try {
+            await window.restoreOwnAnswersFromLedger();
+        } catch (err) {
+            console.warn('[restore] restoreOwnAnswersFromLedger failed during sign-in:', err);
+        }
     }
 
     // Trigger smart sync to restore from cloud if local is empty

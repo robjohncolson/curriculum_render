@@ -150,6 +150,7 @@
         <h1>🧮 AP Statistics Consensus Quiz</h1>
         <div id="messageArea"></div>
         <div id="restoreStatusBanner" class="message success" style="display: none;"></div>
+        <div id="ledgerRestoreNotice" class="message info" role="alert" style="display: none; background: #fff3cd; color: #664d03; border: 2px solid #ffca2c; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;"></div>
         <div id="questionsContainer">
             <div style="text-align: center; padding: 40px 20px; color: #7f8c8d;">
                 <div style="font-size: 32px; margin-bottom: 15px;">⏳</div>
@@ -262,6 +263,11 @@
                 if (typeof updateCurrentUsernameDisplay === 'function') {
                     try { updateCurrentUsernameDisplay(); } catch (_) {}
                 }
+            }
+            if ((typeof _activeLessonSelection === 'undefined' || !_activeLessonSelection) &&
+                typeof window.handleURLNavigation === 'function' &&
+                window.location && window.location.search) {
+                try { await window.handleURLNavigation(); } catch (_) {}
             }
             // 2026-09-09: a same-tab sign-in fires no 'storage' event — replay any quiz
             // answers captured while the session was expired (the drain is ownership-gated,
@@ -2998,14 +3004,38 @@
                 const token = (rc && typeof rc.token === 'function') ? rc.token() : null;
                 const sid = (rc && typeof rc.studentId === 'function') ? rc.studentId() : null;
                 const base = window.ROSTER_SERVICE_URL;
-                const user = window.currentUsername;
-                if (!token || !sid || !base || !user) return;
+                const user = window.currentUsername || (typeof currentUsername !== 'undefined' ? currentUsername : null);
+                if (!token || !sid || !base || !user) {
+                    const reason = !user ? 'no-user' : !base ? 'no-service-url' : !token ? 'no-token' : 'no-student-id';
+                    console.warn('[restore] Cannot restore saved answers from ledger:', reason, {
+                        hasToken: !!token,
+                        hasStudentId: !!sid,
+                        hasBase: !!base,
+                        hasUser: !!user
+                    });
+                    if (!token || !sid || !base) _showLedgerRestoreNotice(reason);
+                    return { ok: false, reason };
+                }
                 const fetchStartedAt = Date.now();   // a retry accepted after this instant may be missing from the reply
                 const res = await fetch(base + '/ledger/student/' + encodeURIComponent(sid), { headers: { Authorization: 'Bearer ' + token } });
-                if (res.status !== 200) return;
+                if (res.status !== 200) {
+                    const reason = (res.status === 401 || res.status === 403) ? 'auth-expired' : ('http-' + res.status);
+                    console.warn('[restore] Ledger restore failed:', reason, '(HTTP ' + res.status + ')');
+                    _showLedgerRestoreNotice(reason);
+                    return { ok: false, reason, status: res.status };
+                }
+                _hideLedgerRestoreNotice();
                 const data = await res.json();
                 const rows = (data && data.rows) || [];
-                if (!rows.length) return;
+                const activeUser = window.currentUsername || (typeof currentUsername !== 'undefined' ? currentUsername : null);
+                if (!rows.length) {
+                    if (user === activeUser && typeof _activeLessonSelection !== 'undefined' && _activeLessonSelection &&
+                        document.getElementById('questionsContainer') && !document.getElementById('questions-list') &&
+                        typeof window.loadLessonWithResources === 'function') {
+                        await window.loadLessonWithResources({ ..._activeLessonSelection, updateUrl: false });
+                    }
+                    return { ok: true, restored: 0, changed: 0, rerendered: false };
+                }
                 ensureClassDataInitialized();
                 if (!classData.users[user]) classData.users[user] = { answers: {}, reasons: {}, timestamps: {}, attempts: {}, charts: {} };
                 const u = classData.users[user];
@@ -3125,6 +3155,34 @@
                 });
                 if (retryStateChanged) _saveQuizRetryState(user);
                 if (restored > 0 && typeof saveClassData === 'function') saveClassData();
+                const activeUserNow = window.currentUsername || (typeof currentUsername !== 'undefined' ? currentUsername : null);
+                const isCurrentUser = (user === activeUserNow);
+                const hasOpenLesson = !!(
+                    isCurrentUser &&
+                    typeof _activeLessonSelection !== 'undefined' &&
+                    _activeLessonSelection &&
+                    document.getElementById('questionsContainer') &&
+                    typeof window.loadLessonWithResources === 'function'
+                );
+                if (hasOpenLesson) {
+                    const openQs = _activeLessonSelection.questions || currentQuestions || [];
+                    const affectsOpenLesson = openQs.some(function (q) { return q && changed.has(q.id); });
+                    const lessonDomMissing = !document.getElementById('questions-list')
+                        || openQs.some(function (q) { return q && !document.querySelector(`[data-question-id="${q.id}"]`); });
+                    if (affectsOpenLesson || lessonDomMissing) {
+                        await window.loadLessonWithResources({ ..._activeLessonSelection, updateUrl: false });
+                        if (settledRetries.size > 0) {
+                            setTimeout(function () {
+                                const curUser = window.currentUsername || (typeof currentUsername !== 'undefined' ? currentUsername : null);
+                                if (user !== curUser) return;
+                                settledRetries.forEach(function (ans, qid) {
+                                    _sayWrongRetryRecorded(qid, ans);
+                                });
+                            }, 150);
+                        }
+                        return { ok: true, restored, changed: changed.size, rerendered: true };
+                    }
+                }
                 // Repaint every visible affected question from its state: inputs, form, key, chart, peers.
                 changed.forEach(function (qid) {
                     if (!(currentQuestions || []).some(function (q) { return q && q.id === qid; })) return;
@@ -3139,10 +3197,61 @@
                         reasonInput.value = getReasonString(u.reasons[qid]);
                     }
                     _refreshAfterReveal(qid);
-                    if (settledRetries.has(qid) && user === currentUsername) _sayWrongRetryRecorded(qid, settledRetries.get(qid));
+                    if (settledRetries.has(qid) && user === activeUserNow) _sayWrongRetryRecorded(qid, settledRetries.get(qid));
                 });
-            } catch (_) { /* best-effort — never block sign-in */ }
+                if (restored > 0 && isCurrentUser && (typeof _activeLessonSelection === 'undefined' || !_activeLessonSelection) &&
+                    typeof renderUnitMenu === 'function' && document.querySelector('#questionsContainer .curriculum-overview')) {
+                    renderUnitMenu();
+                }
+                return { ok: true, restored, changed: changed.size, rerendered: false };
+            } catch (err) {
+                console.warn('[restore] Ledger restore error:', err);
+                _showLedgerRestoreNotice('error');
+                return { ok: false, reason: 'error' };
+            }
         };
+
+        function _showLedgerRestoreNotice(reason) {
+            try {
+                const el = document.getElementById('ledgerRestoreNotice');
+                if (!el) return;
+                el.innerHTML = '';
+                const text = document.createElement('span');
+                if (reason === 'auth-expired') {
+                    text.textContent = 'Your session expired. Sign in to see your saved answers.';
+                } else if (reason === 'no-token' || reason === 'no-student-id' || reason === 'no-session') {
+                    text.textContent = 'Sign in to see your saved answers.';
+                } else {
+                    text.textContent = 'Could not load your saved answers. Sign in to see your saved answers or refresh the page.';
+                }
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'action-button primary';
+                btn.textContent = 'Sign in';
+                btn.style.cssText = 'padding: 6px 14px; font-size: 14px; cursor: pointer;';
+                btn.addEventListener('click', function () {
+                    if (typeof window.showRosterSignInModal === 'function') {
+                        window.showRosterSignInModal();
+                    } else if (typeof window.openRosterPasswordForm === 'function') {
+                        window.openRosterPasswordForm();
+                    } else if (typeof window.showRosterSignIn === 'function') {
+                        window.showRosterSignIn();
+                    }
+                });
+                el.appendChild(text);
+                el.appendChild(btn);
+                el.style.display = 'flex';
+            } catch (_) {}
+        }
+
+        function _hideLedgerRestoreNotice() {
+            try {
+                const el = document.getElementById('ledgerRestoreNotice');
+                if (!el) return;
+                el.style.display = 'none';
+                el.innerHTML = '';
+            } catch (_) {}
+        }
 
         // Smart sync - only sync new or updated answers (current user only)
         let _smartSyncPromise = null;
@@ -4263,6 +4372,8 @@ window.submitManualMerge = submitManualMerge;
         let currentNewUnit = null;
         let currentTopic = null;
         let currentQuestions = [];
+        let _activeLessonSelection = null;
+        let _lessonRenderSeq = 0;
         let allUnitQuestions = [];
         let allUnitTopics = {};
         let chartInstances = {};
@@ -6532,6 +6643,7 @@ function renderLessonSelector(unitInfo) {
             allUnitQuestions = [];
             currentUnit = null;
             currentLesson = null;
+            _activeLessonSelection = null;
 
             // Go to unit menu
             renderUnitMenu();
@@ -6551,6 +6663,7 @@ function renderLessonSelector(unitInfo) {
             currentQuestions = [];
             currentTopic = null;
             currentLesson = null;
+            _activeLessonSelection = null;
 
             const unitData = allCurriculumData[currentNewUnit];
             if (!unitData) {
@@ -13514,11 +13627,25 @@ Respond with JSON:
                 console.log('🚂 Railway connection initialized for real-time presence');
             }
 
+            // Refresh sliding roster session before restoring answers
+            if (window.rosterClient && typeof window.rosterClient.refreshIfNeeded === 'function') {
+                try {
+                    const refreshRes = await window.rosterClient.refreshIfNeeded();
+                    if (refreshRes && !refreshRes.ok && refreshRes.reason !== 'no-session') {
+                        console.warn('[roster] Boot session refresh failed:', refreshRes.reason);
+                    }
+                } catch (err) {
+                    console.warn('[roster] Boot session refresh error:', err);
+                }
+            }
+
             // promptUsername is now async
             await promptUsername();
 
             // After login, check URL parameters for direct navigation
-            await handleURLNavigation();
+            if (window.currentUsername || (typeof currentUsername !== 'undefined' && currentUsername)) {
+                await handleURLNavigation();
+            }
         }
 
         // URL Deep Linking Support
@@ -13585,6 +13712,7 @@ Respond with JSON:
 
             console.warn(`🔗 Unit-only URL does not identify a Fall-2026 unit: ${unitParam}`);
         }
+        window.handleURLNavigation = handleURLNavigation;
 
         // Resolve stable old-unit locators directly against item id prefixes.
         async function navigateToLesson(oldUnit, oldLesson, scrollToQuestionId = null) {
@@ -14396,6 +14524,7 @@ Respond with JSON:
             currentUnit = currentNewUnit;
             currentTopic = null;
             currentLesson = null;
+            _activeLessonSelection = null;
             allUnitQuestions = unitData.questions;
             allUnitTopics = byNewUnit[currentNewUnit];
 
@@ -14425,6 +14554,7 @@ Respond with JSON:
             currentUnit = null;
             currentTopic = null;
             currentLesson = null;
+            _activeLessonSelection = null;
 
             // Show unit menu instead of file upload
             renderUnitMenu();
@@ -14537,6 +14667,7 @@ Respond with JSON:
 
             if (selectedQuestions.length === 0) {
                 currentQuestions = [];
+                _activeLessonSelection = null;
                 return false;
             }
 
@@ -14555,6 +14686,14 @@ Respond with JSON:
             loadQuizReviews();
 
             const newLabel = options.newLabel || context.newLabel || currentTopic;
+            _activeLessonSelection = {
+                questions: selectedQuestions,
+                newUnit: currentNewUnit,
+                newTopic: currentTopic,
+                newLabel,
+                bonus: Boolean(options.bonus || context.bonus),
+                updateUrl: false
+            };
             const topicHeading = SY2627Overlay.topicHeading({
                 newUnit: currentNewUnit,
                 newTopic: currentTopic,
@@ -14682,7 +14821,9 @@ Respond with JSON:
             const questionsList = document.getElementById('questions-list');
             document.getElementById('loading-msg').style.display = 'block';
 
+            const renderSeq = ++_lessonRenderSeq;
             setTimeout(() => {
+                if (renderSeq !== _lessonRenderSeq) return;
                 // Collect all chart tasks for batch rendering
                 const allChartTasks = [];
 
